@@ -1,4 +1,4 @@
-# Copyright 2024, David Goodwin. All rights reserved.
+# Copyright 2026, David Goodwin. All rights reserved.
 #
 # BSD 3-Clause License
 #
@@ -23,13 +23,12 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-# Required to use this class in @tool scripts. Comment-out if not using in
-# @tool scripts. See https://github.com/godotengine/godot/issues/81250
-@tool
+# The up-to-date version of this script is available at:
+# https://github.com/deadeyegoodwin/godot-util/blob/main/smooth_curve/smooth_curve.gd
 
 # Generate a smooth Curve3D from a set of points. The curve will pass through
 # all points and will be continuous at the first and second derivative at
-# each of those points.
+# each of those points. [ see following description for exceptions ]
 #
 # Derived from Kirby Baker’s Mathematics of Computer Graphics course at UCLA.
 # https://www.math.ucla.edu/%7Ebaker/149.1.02w/handouts/dd_splines.pdf.
@@ -41,6 +40,12 @@
 # All B[i]'s must be (re)calculated whenever a new point is specified.
 # From the S and B values the Curve3D control points are (re)calculated
 # for '_curve'.
+#
+# Optionally the direction that the curve leaves the start point and/or the
+# direction that the curve enters the end point can be set
+# (see set_start_point_exit_direction() and set_end_point_entry_direction()). If
+# both values are set and the curve contains only 3 points, then only C1 continuity
+# (velocity) is guarenteed at S[1].
 #
 # Possible improvements: Currently recompute the inverse matrix every time a point is added,
 # for a large number of points this could become a performance issue. One solution is
@@ -60,10 +65,33 @@ var _curve : Curve3D = Curve3D.new()
 # True if new points have been added since the curve has been smoothed.
 var _needs_smoothing : bool = false
 
+# Optional required exit and entry directions for the curve at the start
+# and end point, respectively. The default is Vector3.ZERO which indiates that
+# the direction of the curve exiting/entering the start/end point is not
+# restrained.
+var _start_point_exit_direction : Vector3 = Vector3.ZERO
+var _end_point_entry_direction : Vector3 = Vector3.ZERO
+
 # Remove all points from the curve.
 func reset() -> void:
 	_curve.clear_points()
+	_start_point_exit_direction = Vector3.ZERO
+	_end_point_entry_direction = Vector3.ZERO
 	_needs_smoothing = false
+
+# Set the curve's tangent direction exiting the start point. Set to Vector3.ZERO
+# to remove restriction on exit direction.
+func set_start_point_exit_direction(dir : Vector3) -> void:
+	_start_point_exit_direction = (
+		dir.normalized() if dir.length_squared() > 0.0 else Vector3.ZERO)
+	_needs_smoothing = true
+
+# Set the curve's tangent direction entering the end point. Set to Vector3.ZERO
+# to remove restriction on entry direction.
+func set_end_point_entry_direction(dir : Vector3) -> void:
+	_end_point_entry_direction = (
+		dir.normalized() if dir.length_squared() > 0.0 else Vector3.ZERO)
+	_needs_smoothing = true
 
 # Append a point to the list of points required to be on the curve (that is,
 # append a point to S).
@@ -94,28 +122,86 @@ func curve() -> Curve3D:
 	# Lazily smooth the curve if needed...
 	if _needs_smoothing:
 		_needs_smoothing = false
+
 		# _curve contains the S points. Overwrite existing in/out control points for each of those
 		# points by first calculating B from S, and then calculating Curve3D control points from
 		# B and S.
-		if _curve.point_count <= 2:
-			# For a curve consisting of 1 or 2 points, simply use the points
-			# directly as the smooth curve is a straight line.
+		var n := _curve.point_count
+		if n < 2:
+			# 1-point curve: use the point directly.
 			pass
-		else:
-			# Calculate B from S... For all cases B[0] = S[0] and B[n-1] = S[n-1].
-			var n := _curve.point_count
-			var B : Array[Vector3] = []
-			B.append(_curve.get_point_position(0))
+		elif n == 2:
+			# 2-point curve: apply entry/exit directions for the end/start points.
+			var p0 := _curve.get_point_position(0)
+			var p1 := _curve.get_point_position(1)
+			var handle_len := p0.distance_to(p1) / 3.0
+			_curve.set_point_in(0, Vector3.ZERO)
+			_curve.set_point_out(
+				0, _start_point_exit_direction * handle_len
+				if _start_point_exit_direction != Vector3.ZERO else Vector3.ZERO)
+			_curve.set_point_in(
+				1, -_end_point_entry_direction * handle_len
+				if _end_point_entry_direction != Vector3.ZERO else Vector3.ZERO)
+			_curve.set_point_out(1, Vector3.ZERO)
+		elif ((n == 3) and
+				(_start_point_exit_direction != Vector3.ZERO) and
+				(_end_point_entry_direction != Vector3.ZERO)):
+			# 3-point curve that is over-constrained because both entry/exit
+			# directions are specified. In this case can guarentee only C1
+			# velocity continuity across S[1].
+			var p0 := _curve.get_point_position(0)
+			var p1 := _curve.get_point_position(1)
+			var p2 := _curve.get_point_position(2)
 
-			if _curve.point_count == 3:
+			var d0 := p0.distance_to(p1)
+			var d1 := p1.distance_to(p2)
+
+			var mid_dir := (p2 - p0).normalized()
+			if mid_dir == Vector3.ZERO:
+				mid_dir = (
+					(_start_point_exit_direction + _end_point_entry_direction) * 0.5).normalized()
+
+			_curve.set_point_in(0, Vector3.ZERO)
+			_curve.set_point_out(0, _start_point_exit_direction * (d0 / 3.0))
+
+			_curve.set_point_in(1, -mid_dir * (d0 / 3.0))
+			_curve.set_point_out(1, mid_dir * (d1 / 3.0))
+
+			_curve.set_point_in(2, -_end_point_entry_direction * (d1 / 3.0))
+			_curve.set_point_out(2, Vector3.ZERO)
+		else:
+			# 3-point curve with no entry/exit direction; or 3-point curve with
+			# either, but not both, entry/exit direction; or 4+-point curve
+			var B : Array[Vector3] = []
+			B.resize(n)
+			B[0] = _curve.get_point_position(0)
+			B[n - 1] = _curve.get_point_position(n - 1)
+
+			# Index range [first_free .. last_free] of B[i] that remain unknown
+			var first_free := 1
+			var last_free := n - 2
+
+			if _start_point_exit_direction != Vector3.ZERO:
+				var d0 := _curve.get_point_position(0).distance_to(_curve.get_point_position(1))
+				B[1] = B[0] + _start_point_exit_direction * d0
+				first_free = 2
+
+			if _end_point_entry_direction != Vector3.ZERO:
+				var dn := _curve.get_point_position(n - 2).distance_to(_curve.get_point_position(n - 1))
+				B[n - 2] = B[n - 1] - _end_point_entry_direction * dn
+				last_free = n - 3
+
+			var num_free := last_free - first_free + 1
+			if num_free == 1:
 				# With 3 points only B[1] needs to be calculated. We have:
 				# S[1] = 1/6 B[0] + 2/3 B[1] + 1/6 B[2]
 				# -> S[1] = 1/6 S[0] + 2/3 B[1] + 1/6 S[2]
 				# -> B[1] = 3/2 (S[1] - 1/6 (S[0] + S[2]))
-				B.append(1.5 * (_curve.get_point_position(1) -
-								(1.0 / 6.0) * (_curve.get_point_position(0) + _curve.get_point_position(2))))
-			else:
-				# With 4 or more points, multiple B[i] must be solved for simultaneously using
+				var k := first_free
+				var pt := _curve.get_point_position(k)
+				B[k] = (6.0 * pt - B[k - 1] - B[k + 1]) / 4.0
+			elif num_free >= 2:
+				# With 2 or more free points, multiple B[i] must be solved for simultaneously using
 				# AB = S*, where S* is an nx1 matrix calculated from S, and A is the  "1 4 1" nxn
 				# square matrix:
 				#
@@ -131,31 +217,24 @@ func curve() -> Curve3D:
 				# use: B = A'S*, where A' is the inverse of A. In general finding the inverse of a
 				# matrix is difficult, but because of the regular structure of the "1 4 1" matrix
 				# it is straight-forward.
-				var inverse := _inverse_4_1_4(n - 2)
+				var inverse := _inverse_4_1_4(num_free)
 				var inverse_denominator : int = inverse[-1]
 
-				# Create the S* array...
 				var Sstar : Array[Vector3] = []
-				for i in range(1, n - 1):
-					var pt := _curve.get_point_position(i)
-					if i == 1:
-						Sstar.append((6 * pt) - _curve.get_point_position(0))
-					elif i == (n - 2):
-						Sstar.append((6 * pt) - _curve.get_point_position(n - 1))
-					else:
-						Sstar.append(6 * pt)
+				for i in range(first_free, last_free + 1):
+					var rhs := 6.0 * _curve.get_point_position(i)
+					if i == first_free:
+						rhs -= B[first_free - 1]
+					if i == last_free:
+						rhs -= B[last_free + 1]
+					Sstar.append(rhs)
 
-				# Calculate B[1] to B[n - 2]
-				for i in range(n - 2):
-					var inverse_row : Array[int] = inverse[i]
-					assert(inverse_row.size() == Sstar.size())
-					var b : Vector3 = Vector3.ZERO
-					for idx in range(inverse_row.size()):
-						b += inverse_row[idx] * Sstar[idx] / inverse_denominator
-					B.append(b)
-
-			# B[n-1] = S[n-1]
-			B.append(_curve.get_point_position(n - 1))
+				for r in range(num_free):
+					var inverse_row : Array[int] = inverse[r]
+					var b := Vector3.ZERO
+					for c in range(num_free):
+						b += inverse_row[c] * Sstar[c] / inverse_denominator
+					B[first_free + r] = b
 
 			# From S and B, set in/out control points for _curve.
 			for i in range(n):
@@ -163,12 +242,12 @@ func curve() -> Curve3D:
 				if i == 0:
 					_curve.set_point_in(i, Vector3.ZERO)
 				else:
-					var cp_in : Vector3 = (0.3333 * B[i - 1]) + (0.6667 * B[i])
+					var cp_in : Vector3 = ((1.0 / 3.0) * B[i - 1]) + ((2.0 / 3.0) * B[i])
 					_curve.set_point_in(i, cp_in - pt)
 				if i == (n - 1):
 					_curve.set_point_out(i, Vector3.ZERO)
 				else:
-					var cp_out : Vector3 = (0.6667 * B[i]) + (0.3333 * B[i + 1])
+					var cp_out : Vector3 = ((2.0 / 3.0) * B[i]) + ((1.0 / 3.0) * B[i + 1])
 					_curve.set_point_out(i, cp_out - pt)
 	return _curve
 
